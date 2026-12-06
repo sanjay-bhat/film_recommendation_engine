@@ -202,10 +202,45 @@ fn extract_names_from_json(json_str: &str) -> Vec<String> {
     let mut reading_key = false;
     let mut reading_val = false;
     let mut found_name_key = false;
+    // A `\\uXXXX` escape: how many hex digits have been read, and their value so far; and
+    // the first half of a surrogate pair, waiting for its second.
+    let mut hex: Option<(u32, u32)> = None;
+    let mut high: Option<u32> = None;
 
     for ch in trimmed.chars() {
-        if escape { escape = false; continue; }
-        if ch == '\\' && in_str { escape = true; continue; }
+        // An escape stands for one character of the key or value being read.
+        let decoded = if let Some((n, v)) = hex {
+            let v = v * 16 + ch.to_digit(16).unwrap_or(0);
+            if n < 3 { hex = Some((n + 1, v)); continue; }
+            hex = None;
+            match (high.take(), v) {
+                (None, 0xD800..=0xDBFF) => { high = Some(v); continue; }
+                (Some(h), 0xDC00..=0xDFFF) => {
+                    char::from_u32(0x10000 + ((h - 0xD800) << 10) + (v - 0xDC00))
+                }
+                (_, v) => char::from_u32(v),
+            }
+            .unwrap_or('\u{FFFD}')
+        } else if escape {
+            escape = false;
+            match ch {
+                'u' => { hex = Some((0, 0)); continue; }
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                other => other,
+            }
+        } else {
+            if ch == '\\' && in_str { escape = true; continue; }
+            '\0'
+        };
+        if decoded != '\0' {
+            if reading_key { current_key.push(decoded); }
+            else if reading_val { current_val.push(decoded); }
+            continue;
+        }
 
         if ch == '"' && !escape {
             if !in_str {
@@ -238,9 +273,11 @@ fn extract_names_from_json(json_str: &str) -> Vec<String> {
 
         match ch {
             '{' => { depth += 1; }
-            '}' => { depth -= 1; found_name_key = false; }
+            // A value that isn't a string (`"id": 28`) never reaches a closing quote, so the
+            // end of the pair is what says the value is over.
+            '}' => { depth -= 1; found_name_key = false; reading_val = false; }
             ':' if depth > 0 => { reading_val = true; }
-            ',' if depth > 0 => { found_name_key = false; }
+            ',' if depth > 0 => { found_name_key = false; reading_val = false; }
             _ => {}
         }
 
